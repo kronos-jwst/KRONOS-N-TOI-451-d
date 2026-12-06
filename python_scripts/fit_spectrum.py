@@ -17,9 +17,7 @@ warnings.filterwarnings("ignore")
 __all__ = ["SpectrumFit"]
 
 class SpectrumFit(object):
-    def __init__(self, x, y, yerr, distance, logg, feh, theta,
-                 mode='jwst/niriss/soss/order1',
-                 grid='newera_jwst', co_ratio=0.5, interpolate=True,
+    def __init__(self, x, y, yerr, distance,
                  flux_unit=u.erg/u.cm**2/u.micron/u.s, wave_unit=u.micron):
 
         # u.Quantity attaches the unit to plain arrays and converts arrays
@@ -27,31 +25,103 @@ class SpectrumFit(object):
         self.x           = u.Quantity(x, wave_unit)    # wavelength
         self.y           = u.Quantity(y, flux_unit)    # flux
         self.yerr        = u.Quantity(yerr, flux_unit) # flux error
-        self.init_theta  = theta # this is saved for posterity
-        self.logg        = logg  # log(g) of the host star
-        self.feh         = feh   # metallicity of the host star
-        self.theta       = theta # this is adjusted during the fit
         self.distance    = distance * u.pc  # distance in parsecs
-        self.mode        = mode
-        self.grid        = grid
-        self.co_ratio    = co_ratio
-        self.labels      = list(theta.keys())
-        self.interpolate = interpolate
 
         self.wave_unit = wave_unit
         self.flux_unit = flux_unit
 
-        self._define_spectral_grid()
+
+    def prior_transform(self, u):
+        """ Unit cube -> physical parameters (this is the prior). """
+        x = np.empty_like(u)
+
+        for i, key in enumerate(self.free_keys):
+            p = self.theta[key]
+            a, b = p['bounds']
+            dist = p['distribution'].lower()
+
+            # a = lo; b = hi. define the lower limit as a and the upper limit as b
+            if dist == 'uniform':
+                x[i] = a + (b - a) * u[i]
+
+            # a = mu; b = sigma. define a gaussian normal prior
+            elif dist == 'normal':
+                x[i] = norm.ppf(u[i], loc=a, scale=b)
+
+            else:
+                raise ValueError(f"{p['distribution']} prior not implemented.")
+
+        return x
 
 
-    def _define_spectral_grid(self):
-        grid = SpectralGrid(teff_bds = (2000.0, 5000.0),
-                            logg_bds = (4.5, 5.0),
-                            metallicity_bds = (-0.5, 0.5),
-                            model_grid = self.grid,
-                            co_ratio = self.co_ratio
+    def set_values(self, params):
+        """ Define the value of the parameter that is updated in the NestedSampler. """
+        for key, val in zip(self.free_keys, params):
+            self.theta[key]['value'] = val
+
+
+    def define_value(self, key):
+        """ Defines the values for the SpectralGrid """
+        if self.init_theta[key]['distribution'].lower() == 'fixed':
+            val = self.init_theta[key]['bounds'] + 0.0
+            return val - 0.01, val + 0.01
+
+        elif self.init_theta[key]['distribution'].lower() == 'uniform':
+            return self.init_theta[key]['bounds'][0] + 0.0, self.init_theta[key]['bounds'][1] + 0.0
+
+        elif self.init_theta[key]['distribution'].lower() == 'normal':
+            mu  = self.init_theta[key]['bounds'][0] + 0.0
+            std = self.init_theta[key]['bounds'][1] + 0.0
+            return mu-std, mu+std
+
+        return("Prior not implemented.")
+
+
+    def define_spectral_grid(self, theta, grid_name="newera_jwst",
+                             co_ratio=0.5, mode="jwst/niriss/soss/order1", interpolate=True):
+
+        if ('dt_hot' in theta) != ('f_hot' in theta):
+            raise ValueError("Give both `dt_hot` and `f_hot` in theta, or neither.")
+        self.fit_hot = 'f_hot' in theta
+
+        self.init_theta  = copy.deepcopy(theta) # keeps a copy of the initial input parameters
+        self.theta       = copy.deepcopy(theta)
+        self.co_ratio    = co_ratio
+        self.mode        = mode
+        self.grid_name   = grid_name
+        self.interpolate = interpolate
+
+        # sets fixed parameters
+        for key, p in self.theta.items():
+            if p['distribution'].lower() == 'fixed':
+                p['value'] = p['bounds']
+
+        # define the logg, metallicity grid
+        logg_lo, logg_up  = self.define_value(key='logg')
+        feH_lo, feH_up    = self.define_value(key='feh')
+
+        # define the temperature grid. this only works for normal dist. on t_phot
+        mu, std = self.init_theta['t_phot']['bounds']
+        nsig   = 5.0
+
+        # if fitting hot component
+        dt_hot_max = np.nanmax(self.init_theta['dt_hot']['bounds']) if self.fit_hot else 0.0
+
+        teff_bds = (mu - nsig*std - np.nanmax(self.init_theta['dt_spot']['bounds']),
+                    mu + nsig*std + dt_hot_max)
+
+        grid = SpectralGrid(teff_bds = teff_bds,
+                            logg_bds = (logg_lo, logg_up),
+                            metallicity_bds = (feH_lo, feH_up),
+                            model_grid = grid_name,
+                            co_ratio = co_ratio
                             )
-        self.grid = grid
+
+        self.grid     = grid
+        self.grid_obs = grid.observed_by(mode, wavelength=self.x, on_invalid="nan")
+
+        self.free_keys = [k for k,p in self.theta.items() if p['distribution'].lower() != 'fixed']
+        self.ndim      = len(self.free_keys)
         return
 
 
@@ -63,178 +133,87 @@ class SpectrumFit(object):
 
     def component_flux(self, temp):
         """ Generate the flux of one temperature component. """
-        model = self.grid.get_spectrum(temp, self.logg, metallicity=self.feh,
-                                       interpolate=self.interpolate)
-        output = model.observed_by(self.mode, wavelength=self.x,
-                                   on_invalid="nan")
-        return output.flux.to(self.flux_unit)
+        flux = self.grid_obs.get_flux(temp, self.theta['logg']['value'],
+                                      metallicity=self.theta['feh']['value'],
+                                      interpolate=self.interpolate)
+        return flux.to(self.flux_unit)
+
+
+    @staticmethod
+    def offsets_to_temperatures(t_phot, dt_spot, dt_hot):
+        """ Returns t_spot and t_hot. """
+        return t_phot - dt_spot, t_phot + dt_hot
+
+
+    def component_temperatures(self):
+        """ Current (t_spot, t_phot, t_hot) built from t_phot, dt_spot, dt_hot. """
+        t_phot = self.theta['t_phot']['value'] + 0.0
+
+        dt_hot = self.theta['dt_hot']['value'] if self.fit_hot else 0.0
+
+        t_spot, t_hot = self.offsets_to_temperatures(
+            t_phot, self.theta['dt_spot']['value'], dt_hot)
+        return t_spot, t_phot, t_hot
 
 
     def model_flux(self):
-        """ Generate the composite model spectrum. """
-        fspot = self.theta['f_spot']['value'] + 0.0
-        fphot = 1.0 - fspot
+        """ Generate the composite model spectrum.
 
-        comp1 = fspot * self.component_flux(self.theta['t_spot']['value'])
-        comp2 = fphot * self.component_flux(self.theta['t_phot']['value'])
+        Returns ``None`` (rejected) when ``f_spot + f_hot > 1``, i.e. when the
+        photosphere fraction ``f_phot = 1 - f_spot - f_hot`` would be negative,
+        or when any component temperature falls outside the loaded model grid.
+        The latter truncates the temperature priors to the grid range rather
+        than extrapolating the models beyond it.
+        """
+        fspot = self.theta['f_spot']['value'] + 0.0
+
+        fhot  = self.theta['f_hot']['value'] + 0.0 if self.fit_hot else 0.0
+
+        if fspot + fhot > 1.0:
+            return None
+        fphot = max(1.0 - fspot - fhot, 0.0)
+
+        t_spot, t_phot, t_hot = self.component_temperatures()
+        t_lo, t_hi = self.grid_obs.teff_bds
+
+        if not (t_lo <= t_spot and t_hot <= t_hi and t_lo <= t_phot <= t_hi):
+            return None
+
+        comp1 = fspot * self.component_flux(t_spot)
+        comp2 = fphot * self.component_flux(t_phot)
+        model = comp1 + comp2
+
+        if self.fit_hot:
+            comp3 = fhot  * self.component_flux(t_hot)
+            model = model + comp3
 
         scale = self.calculate_scale(self.theta['radius']['value'])
 
-        return (comp1 + comp2) * scale.value
-
-    def uniform_dist(self, val, lo, hi):
-        """ Uniform prior. """
-        if lo < val < hi:
-            return 0.0
-        return -np.inf
-
-
-    def normal_dist(self, val, mu, std):
-        """ Normal distribution. """
-        term1 = 1.0 / np.sqrt(2.0 * np.pi * std**2.0)
-        exp   = (val - mu)**2.0 / (2.0 * std**2.0)
-        return term1 * np.exp(-exp)
+        return model * scale.value
 
 
     def log_likelihood(self):
         """ Defines the log likelihood. """
-        # Work in plain floats (in self.flux_unit): np.log needs a dimensionless
-        # argument, and the variance carries (flux unit)**2.
-        model = self.model_flux().to_value(self.flux_unit)
+        model = self.model_flux()
+
+        # forbidden fractions or off-grid temperature
+        if model is None:
+            return -np.inf
+
+        model = model.to_value(self.flux_unit)
         y     = self.y.to_value(self.flux_unit)
         yerr  = self.yerr.to_value(self.flux_unit)
 
-        yerr_inflated = yerr**2.0 + model**2.0 * np.exp(2*self.theta['jit']['value'])
+        sigma2 = yerr**2.0 + model**2.0 * np.exp(2.0 * self.theta['log_f']['value'])
 
-        val = -0.5 * np.nansum( (y-model)**2.0 / yerr_inflated + np.log(yerr_inflated))
-        return val
+        term1  = np.log(2 * np.pi * sigma2)
+        fit    = (y - model)**2.0 / sigma2
 
-
-    def log_prior(self):
-        """ Defines the log priors. """
-        logp = 0.0
-
-        for key in self.theta.keys():
-            if self.theta[key]['distribution'] == 'normal':
-                logp += normal_dist(self.theta[key]['value'],
-                                    self.theta[key]['bounds'][0],
-                                    self.theta[key]['bounds'][1])
-
-            elif self.theta[key]['distribution'] == 'uniform':
-                logp += uniform_dist(self.theta[key]['value'],
-                                     self.theta[key]['bounds'][0],
-                                     self.theta[key]['bounds'][1])
-
-            else:
-                return('Only `normal` and `uniform` priors are implemented.')
-        return logp
+        return -0.5 * np.nansum(term1 + fit)
 
 
-    def log_probability(self):
-        """ Log probability function. """
-        lp = self.log_prior
-        if not np.isfinite(lp):
-            return -np.inf
-        return lp + self.log_likelihood()
-
-
-    # ------------------------------------------------------------------
-    # Nested sampling with dynesty
-    # ------------------------------------------------------------------
-    _SAMPLED_DISTRIBUTIONS = ('uniform', 'normal')
-
-    @property
-    def free_labels(self):
-        """ Names of the sampled parameters, in sampling order. """
-        return [key for key in self.labels
-                if self.theta[key]['distribution'] in self._SAMPLED_DISTRIBUTIONS]
-
-
-    def set_theta(self, params):
-        """ Write a parameter vector into ``self.theta[key]['value']``.
-
-        Sampled parameters take their values from ``params`` (ordered as
-        ``free_labels``); ``fixed`` parameters take their ``bounds`` value.
-        """
-        for key in self.labels:
-            if self.theta[key]['distribution'] == 'fixed':
-                self.theta[key]['value'] = self.theta[key]['bounds']
-        for key, val in zip(self.free_labels, params):
-            self.theta[key]['value'] = float(val)
-        return
-
-
-    def prior_transform(self, u):
-        """ Map the dynesty unit cube onto the priors defined in ``theta``.
-
-        ``uniform`` bounds are [lo, hi]; ``normal`` bounds are [mean, std].
-        This is the same prior as ``log_prior``, expressed as the inverse
-        cumulative distribution that nested sampling requires.
-        """
-        params = np.empty(len(self.free_labels))
-        for i, key in enumerate(self.free_labels):
-            lo_or_mu, hi_or_std = self.theta[key]['bounds']
-            if self.theta[key]['distribution'] == 'uniform':
-                params[i] = lo_or_mu + u[i] * (hi_or_std - lo_or_mu)
-            else:
-                params[i] = norm.ppf(u[i], loc=lo_or_mu, scale=hi_or_std)
-        return params
-
-
-    def dynesty_log_likelihood(self, params):
-        """ Log likelihood for dynesty: set ``theta`` then call ``log_likelihood``.
-
-        The priors are applied by ``prior_transform``, so ``log_prior`` is not
-        added here (that would count them twice).
-        """
-        self.set_theta(params)
+    def dynesty_loglike(self, params):
+        """ Log likelihood for the dynesty fit. """
+        self.set_values(params)
         logl = self.log_likelihood()
-        logl = float(np.asarray(getattr(logl, 'value', logl)))
-        if np.isnan(logl):
-            raise ValueError('log_likelihood returned NaN for '
-                             f'{dict(zip(self.free_labels, params))}')
-        return logl
-
-
-    def run_dynesty(self, nlive=500, dlogz=0.1, bound='multi', sample='auto',
-                    rstate=None, print_progress=True, **sampler_kwargs):
-        """ Run ``dynesty.NestedSampler`` over the free parameters in ``theta``.
-
-        Extra keyword arguments are passed to ``dynesty.NestedSampler``.
-        The sampler and results are stored as ``self.sampler`` and
-        ``self.results``; the results are also returned.
-        """
-        for key in self.labels:
-            dist = self.theta[key]['distribution']
-            if dist not in self._SAMPLED_DISTRIBUTIONS + ('fixed',):
-                raise ValueError(f"Unsupported distribution '{dist}' for '{key}'. "
-                                 "Use 'uniform', 'normal' or 'fixed'.")
-        if not self.free_labels:
-            raise ValueError('theta has no free (uniform or normal) parameters.')
-        if rstate is None:
-            rstate = np.random.default_rng()
-
-        self.sampler = dynesty.NestedSampler(self.dynesty_log_likelihood,
-                                             self.prior_transform,
-                                             len(self.free_labels),
-                                             nlive=nlive, bound=bound,
-                                             sample=sample, rstate=rstate,
-                                             **sampler_kwargs)
-        self.sampler.run_nested(dlogz=dlogz, print_progress=print_progress)
-        self.results = self.sampler.results
-        return self.results
-
-
-    def posterior_samples(self):
-        """ Equally weighted posterior samples, columns ordered as ``free_labels``. """
-        weights = np.exp(self.results.logwt - self.results.logz[-1])
-        return dyfunc.resample_equal(self.results.samples, weights)
-
-
-    def summarize(self, percentiles=(16, 50, 84)):
-        """ Posterior percentiles for each free parameter, plus ln(evidence). """
-        samples = self.posterior_samples()
-        summary = {key: np.percentile(samples[:, i], percentiles)
-                   for i, key in enumerate(self.free_labels)}
-        summary['logz'] = (self.results.logz[-1], self.results.logzerr[-1])
-        return summary
+        return logl if np.isfinite(logl) else -1e300
